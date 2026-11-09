@@ -107,6 +107,17 @@ static int kc_auto_bl_secs = 8;
  * redrawn and no minute alarm is armed (unreadable without light, Axel
  * 17-10-2026); a side key redraws first, then lights.  Y = v24. */
 static bool kc_dark_tick;
+/* v25t (C2): Y = with the lid closed, once the backlight goes off the
+ * cover panel is powered off as on lid open (off cmds, reset low,
+ * regulators released: L6 off, L17 to LPM); a side key powers it back on,
+ * redraws, then lights (~0.5 s).  N = v24b (panel on, dark). */
+static bool kc_dark_off;
+/* v25t2 (C4): Y = the backlight seconds after a lid close or side key no
+ * longer hold a wakeup source: the system may suspend with the light on
+ * (GPIO 12 keeps its level) and a BOOTTIME alarm wakes it once to turn it
+ * off.  N = v24b (awake for auto_bl_secs + 0.5 s).
+ * v25 (18-10-2026): Y by default (real lid 18-10 00:04: suspended lit, off ~8 s later). */
+static bool kc_bl_nowake = true;
 static int kc_dst = -1;			/* -1 auto, 0 off, 1 EU, 2 US */
 
 static struct s22_kclock {
@@ -151,6 +162,8 @@ static struct s22_kclock {
 	struct delayed_work bl_work;
 	struct work_struct key_work;
 	struct wakeup_source *ws_bl;
+	struct alarm bl_alarm;		/* v25t2 C4 */
+	u32 bl_end_ms;			/* C4: boottime ms when the light ends */
 	struct input_handler key_handler;
 
 	struct alarm alarm;
@@ -160,7 +173,7 @@ static struct s22_kclock {
 	bool ready;			/* buffers, alarm and wakeup source set up */
 
 	u32 n_frames, n_partial, n_same, n_nobg, n_off, n_err, n_alarm, n_resume;
-	u32 n_take, n_release, n_keys, n_dark;
+	u32 n_take, n_release, n_keys, n_dark, n_doff, n_blal;
 	u32 n_enter, n_leave, n_von, n_voff, n_swallow;
 } kc = {
 	.lock = __MUTEX_INITIALIZER(kc.lock),
@@ -369,20 +382,34 @@ static void kc_light_locked(void)
 	mdss_spi_s22_cover_bl(1);
 	kc.bl_lit = true;
 	if (secs > 0) {
-		/* stay awake so the off work runs on time, not after resume */
-		__pm_wakeup_event(kc.ws_bl, secs * 1000 + 500);
+		if (READ_ONCE(kc_bl_nowake)) {
+			/* v25t2 C4: sleep while lit; the alarm wakes once */
+			kc.bl_end_ms = (u32)ktime_to_ms(ktime_get_boottime()) +
+				       secs * 1000;
+			alarm_start_relative(&kc.bl_alarm, ktime_set(secs, 0));
+		} else {
+			/* stay awake so the off work runs on time, not after resume */
+			__pm_wakeup_event(kc.ws_bl, secs * 1000 + 500);
+		}
 		mod_delayed_work(system_wq, &kc.bl_work, secs * HZ);
 	}
 }
 
+static int kc_power_off_locked(struct spi_panel_data *ctrl);
+
 static void kc_bl_off_fn(struct work_struct *work)
 {
+	alarm_try_to_cancel(&kc.bl_alarm);
 	mutex_lock(&kc.lock);
 	/* auto_bl_secs < 0 keeps it lit; 0 set while lit turns it off */
 	if (kc.own && kc.bl_lit && READ_ONCE(kc_auto_bl_secs) >= 0) {
 		mdss_spi_s22_cover_bl(0);
 		kc.bl_lit = false;
 		kc_arm_locked();	/* v24b: dark, cancels the minute alarm */
+		/* v25t C2: no frame can be queued here (kc.lock held) */
+		if (READ_ONCE(kc_dark_off) && kc_dark_locked() && kc.ctrl &&
+		    kc_panel_powered(kc.ctrl) && !kc_power_off_locked(kc.ctrl))
+			kc.n_doff++;
 	}
 	mutex_unlock(&kc.lock);
 }
@@ -478,6 +505,7 @@ static void kc_stop_drawing_locked(void)
 	kc.light_pending = false;
 	kc.shown = -1;
 	cancel_delayed_work(&kc.bl_work);
+	alarm_try_to_cancel(&kc.bl_alarm);
 }
 
 /* KC_P_ENTER: Android's power, frames and backlight become virtual. */
@@ -599,6 +627,11 @@ static void kc_tick(void)
 	}
 	if ((plan & KC_P_TAKE) && kc_take_locked(ctrl))
 		goto out;
+	/* v25t C2: the panel was powered off while dark; anything to show
+	 * (key, dark_tick=Y) powers it on and redraws it in full first */
+	if (kc.own && !kc_panel_on(ctrl) && !kc_dark_locked() &&
+	    kc_take_locked(ctrl))
+		goto out;
 	if (!kc.enabled && !kc.own)
 		goto out;
 	if (kc_dark_locked()) {
@@ -687,6 +720,22 @@ static enum alarmtimer_restart kc_alarm_fn(struct alarm *alarm, ktime_t now)
 	return ALARMTIMER_NORESTART;
 }
 
+/* v25t2 C4: the delayed work does not count suspended time; run it now and
+ * hold the system until it has turned the light off */
+static void kc_bl_due(void)
+{
+	__pm_wakeup_event(kc.ws_bl, 1000);
+	mod_delayed_work(system_wq, &kc.bl_work, 0);
+}
+
+static enum alarmtimer_restart kc_bl_alarm_fn(struct alarm *alarm,
+					      ktime_t now)
+{
+	kc.n_blal++;
+	kc_bl_due();
+	return ALARMTIMER_NORESTART;
+}
+
 static int kc_pm_notify(struct notifier_block *nb, unsigned long event,
 			void *unused)
 {
@@ -695,6 +744,10 @@ static int kc_pm_notify(struct notifier_block *nb, unsigned long event,
 	} else if (event == PM_POST_SUSPEND) {
 		WRITE_ONCE(kc.suspending, false);
 		kc.n_resume++;
+		if (READ_ONCE(kc.bl_lit) && READ_ONCE(kc_bl_nowake) &&
+		    (s32)((u32)ktime_to_ms(ktime_get_boottime()) -
+			  READ_ONCE(kc.bl_end_ms)) >= 0)
+			kc_bl_due();
 		kc_queue_tick();
 	}
 	return NOTIFY_DONE;
@@ -923,7 +976,7 @@ static int kc_config_get(char *buf, const struct kernel_param *kp)
 
 	mutex_lock(&kc.lock);
 	n = scnprintf(buf, PAGE_SIZE,
-		"%d %d %d %d %d %d %d %d 0x%04x %lld %lld %lld | window %s lid %s bg %d shown %lld | frames %u partial %u same %u nobg %u off %u err %u alarm %u resume %u | auto %s client %d android %s own %d bl %d take %u release %u keys %u tz %d set %lld | active %d busy %d enter %u leave %u von %u voff %u swallow %u batt %d%s | dark %u\n",
+		"%d %d %d %d %d %d %d %d 0x%04x %lld %lld %lld | window %s lid %s bg %d shown %lld | frames %u partial %u same %u nobg %u off %u err %u alarm %u resume %u | auto %s client %d android %s own %d bl %d take %u release %u keys %u tz %d set %lld | active %d busy %d enter %u leave %u von %u voff %u swallow %u batt %d%s | dark %u doff %u blal %u\n",
 		kc.enabled, kc.x, kc.y, kc.w, kc.h, kc.cx, kc.base, kc.h24,
 		kc.color, kc.off, kc.next_utc, kc.next_off,
 		kc.window_ok ? "ok" : "unusable",
@@ -937,7 +990,7 @@ static int kc_config_get(char *buf, const struct kernel_param *kp)
 		(long long)READ_ONCE(s22_sys_tz_set), kc.active,
 		kc.android_busy, kc.n_enter, kc.n_leave, kc.n_von, kc.n_voff,
 		READ_ONCE(kc.n_swallow), kc.batt_cap,
-		kc.batt_chg ? " chg" : "", kc.n_dark);
+		kc.batt_chg ? " chg" : "", kc.n_dark, kc.n_doff, kc.n_blal);
 	mutex_unlock(&kc.lock);
 	return n;
 }
@@ -988,6 +1041,12 @@ static const struct kernel_param_ops kc_dark_tick_ops = {
 module_param_cb(dark_tick, &kc_dark_tick_ops, &kc_dark_tick, 0644);
 MODULE_PARM_DESC(dark_tick,
 	"autonomous clock: keep redrawing every minute with the backlight off (Y = v24; N = redraw only when lit)");
+module_param_named(dark_off, kc_dark_off, bool, 0644);
+MODULE_PARM_DESC(dark_off,
+	"autonomous clock: power the cover panel off while dark (Y = C2; a side key powers it on, redraws, then lights)");
+module_param_named(bl_nowake, kc_bl_nowake, bool, 0644);
+MODULE_PARM_DESC(bl_nowake,
+	"autonomous clock: suspend while the backlight is lit and turn it off from a wakeup alarm (Y = C4; N = stay awake while lit)");
 module_param_named(dst, kc_dst, int, 0644);
 MODULE_PARM_DESC(dst,
 	"autonomous clock DST until Android resets the zone: -1 auto, 0 off, 1 EU, 2 US");
@@ -1067,6 +1126,7 @@ static int __init s22_kclock_init(void)
 	INIT_WORK(&kc.work, kc_work_fn);
 	INIT_WORK(&kc.key_work, kc_key_fn);
 	INIT_DELAYED_WORK(&kc.bl_work, kc_bl_off_fn);
+	alarm_init(&kc.bl_alarm, ALARM_BOOTTIME, kc_bl_alarm_fn);
 	alarm_init(&kc.alarm, ALARM_REALTIME, kc_alarm_fn);
 	kc.pm_nb.notifier_call = kc_pm_notify;
 	register_pm_notifier(&kc.pm_nb);
