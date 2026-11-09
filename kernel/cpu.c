@@ -27,6 +27,7 @@
 #include <linux/relay.h>
 #include <linux/slab.h>
 #include <linux/highmem.h>
+#include <linux/moduleparam.h>
 
 #include <trace/events/power.h>
 #define CREATE_TRACE_POINTS
@@ -1349,6 +1350,18 @@ void __weak arch_enable_nonboot_cpus_end(void)
 {
 }
 
+/*
+ * CAT S22 v23: s22_pm.skip_resume_cpu_uevent (default N = stock).  The
+ * KOBJ_ONLINE below goes out for each CPU brought back after every
+ * suspend (3 per cycle on the QM215), although no KOBJ_OFFLINE was sent
+ * when they were taken down: for userspace those CPUs never left.  Each
+ * one wakes ueventd (recursive restorecon of /sys/devices/system/cpu/cpuN)
+ * and every uevent listener (health HAL, EPOLLWAKEUP).  Only the uevent
+ * is skipped; the hotplug itself is unchanged, and CPUs offlined from
+ * userspace are not in frozen_cpus.
+ */
+static bool s22_skip_resume_cpu_uevent = true;	/* v24b: Y by default */
+
 void enable_nonboot_cpus(void)
 {
 	int cpu, error;
@@ -1370,6 +1383,8 @@ void enable_nonboot_cpus(void)
 		trace_suspend_resume(TPS("CPU_ON"), cpu, false);
 		if (!error) {
 			pr_info("CPU%d is up\n", cpu);
+			if (READ_ONCE(s22_skip_resume_cpu_uevent))
+				continue;
 			cpu_device = get_cpu_device(cpu);
 			if (!cpu_device)
 				pr_err("%s: failed to get cpu%d device\n",
@@ -1387,6 +1402,11 @@ void enable_nonboot_cpus(void)
 out:
 	cpu_maps_update_done();
 }
+
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "s22_pm."
+module_param_named(skip_resume_cpu_uevent, s22_skip_resume_cpu_uevent, bool,
+		   0644);
 
 static int __init alloc_frozen_cpus(void)
 {

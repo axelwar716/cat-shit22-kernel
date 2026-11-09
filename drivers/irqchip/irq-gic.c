@@ -50,6 +50,8 @@
 #include <asm/virt.h>
 
 #include <linux/syscore_ops.h>
+#include <linux/wakeup_reason.h>
+#include <linux/moduleparam.h>
 #include "irq-gic-common.h"
 
 #ifdef CONFIG_ARM64
@@ -1242,14 +1244,27 @@ static int gic_suspend(void)
 	return 0;
 }
 
+/*
+ * CAT S22 v23: s22_pm.wakeup_reason (default 0 = stock).  No driver on
+ * this kernel calls log_wakeup_reason(), so the suspend HAL always reads
+ * an empty last_resume_reason and batterystats shows "unknown" for every
+ * wake up.  1 = record each pending enabled IRQ at resume (no printk),
+ * 2 = record and print ("Resume caused by IRQ ...").  Runs once per
+ * resume in syscore context; does not change what wakes the system.
+ * GPIO wakes (hall, keypad...) are recorded by msm_pinctrl_resume() with
+ * their own IRQ, before the TLMM summary IRQ recorded here.
+ */
+int s22_pm_wakeup_reason = 1;	/* v24b: 1 by default */
+
 static void gic_show_resume_irq(struct gic_chip_data *gic)
 {
 	unsigned int i;
 	u32 enabled;
 	u32 pending[32];
 	void __iomem *base = gic_data_dist_base(gic);
+	int s22_wr = READ_ONCE(s22_pm_wakeup_reason);
 
-	if (!msm_show_resume_irq_mask)
+	if (!msm_show_resume_irq_mask && !s22_wr)
 		return;
 
 	for (i = 0; i * 32 < gic->gic_irqs; i++) {
@@ -1270,9 +1285,20 @@ static void gic_show_resume_irq(struct gic_chip_data *gic)
 		else if (desc->action && desc->action->name)
 			name = desc->action->name;
 
-		pr_warn("%s: %d triggered %s\n", __func__, i, name);
+		if (msm_show_resume_irq_mask)
+			pr_warn("%s: %d triggered %s\n", __func__, i, name);
+		if (s22_wr && irq) {
+			if (s22_wr == 1)
+				s22_log_wakeup_reason_quiet(irq);
+			else
+				log_wakeup_reason(irq);
+		}
 	}
 }
+
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "s22_pm."
+module_param_named(wakeup_reason, s22_pm_wakeup_reason, int, 0644);
 
 static void gic_resume_one(struct gic_chip_data *gic)
 {

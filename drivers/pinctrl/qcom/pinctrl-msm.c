@@ -17,6 +17,7 @@
 #include <linux/err.h>
 #include <linux/io.h>
 #include <linux/irq.h>
+#include <linux/wakeup_reason.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
@@ -1704,8 +1705,9 @@ static void msm_pinctrl_resume(void)
 	const struct msm_pingroup *g;
 	const char *name = "null";
 	struct msm_pinctrl *pctrl = msm_pinctrl_data;
+	int s22_wr = READ_ONCE(s22_pm_wakeup_reason);
 
-	if (!msm_show_resume_irq_mask)
+	if (!msm_show_resume_irq_mask && !s22_wr)
 		return;
 
 	spin_lock_irqsave(&pctrl->lock, flags);
@@ -1720,7 +1722,14 @@ static void msm_pinctrl_resume(void)
 			else if (desc->action && desc->action->name)
 				name = desc->action->name;
 
-			pr_warn("%s: %d triggered %s\n", __func__, irq, name);
+			if (msm_show_resume_irq_mask)
+				pr_warn("%s: %d triggered %s\n", __func__,
+					irq, name);
+			/* CAT S22 v23: s22_pm.wakeup_reason */
+			if (s22_wr == 1 && irq)
+				s22_log_wakeup_reason_quiet(irq);
+			else if (s22_wr && irq)
+				log_wakeup_reason(irq);
 		}
 	}
 	spin_unlock_irqrestore(&pctrl->lock, flags);

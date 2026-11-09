@@ -130,6 +130,19 @@ void log_wakeup_reason(int irq)
 	spin_unlock(&resume_reason_lock);
 }
 
+/*
+ * CAT S22 v23: same record as log_wakeup_reason() (last_resume_reason in
+ * sysfs, read by the suspend HAL into batterystats) without the printk,
+ * for s22_pm.wakeup_reason=1 from gic_show_resume_irq().
+ */
+void s22_log_wakeup_reason_quiet(int irq)
+{
+	spin_lock(&resume_reason_lock);
+	if (irqcount < MAX_WAKEUP_REASON_IRQS)
+		irq_list[irqcount++] = irq;
+	spin_unlock(&resume_reason_lock);
+}
+
 int check_wakeup_reason(int irq)
 {
 	int irq_no;

@@ -22,6 +22,10 @@
 
 void log_wakeup_reason(int irq);
 int check_wakeup_reason(int irq);
+/* CAT S22 v23: log_wakeup_reason() without the printk */
+void s22_log_wakeup_reason_quiet(int irq);
+/* s22_pm.wakeup_reason (drivers/irqchip/irq-gic.c): 0 off, 1 quiet, 2 printk */
+extern int s22_pm_wakeup_reason;
 
 #ifdef CONFIG_SUSPEND
 void log_suspend_abort_reason(const char *fmt, ...);

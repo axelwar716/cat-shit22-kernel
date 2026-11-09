@@ -492,6 +492,16 @@ static void suspend_finish(void)
  * Fail if that's not the case.  Otherwise, prepare for system suspend, make the
  * system enter the given sleep state and clean up after wakeup.
  */
+/*
+ * CAT S22 v23: s22_pm.skip_sync (default N = stock).  sys_sync() before
+ * every suspend took ~62 ms of the ~190 ms kernel path per cycle in the
+ * 04-10-2026 forensics (lid closed, ~1 cycle/s).  With the switch on it is
+ * skipped, as CONFIG_SUSPEND_SKIP_SYNC=y does (Pixel kernels); writeback
+ * and the filesystems' own commit timers still flush dirty data, RAM is
+ * kept during suspend.  .config is unchanged: this is the runtime form.
+ */
+static bool s22_skip_sync = true;	/* v24b: Y by default */
+
 static int enter_state(suspend_state_t state)
 {
 	int error;
@@ -514,11 +524,14 @@ static int enter_state(suspend_state_t state)
 		freeze_begin();
 
 #ifndef CONFIG_SUSPEND_SKIP_SYNC
-	trace_suspend_resume(TPS("sync_filesystems"), 0, true);
-	pr_info("PM: Syncing filesystems ... ");
-	sys_sync();
-	pr_cont("done.\n");
-	trace_suspend_resume(TPS("sync_filesystems"), 0, false);
+	/* CAT S22 v23: s22_pm.skip_sync, CONFIG_SUSPEND_SKIP_SYNC at runtime */
+	if (!READ_ONCE(s22_skip_sync)) {
+		trace_suspend_resume(TPS("sync_filesystems"), 0, true);
+		pr_info("PM: Syncing filesystems ... ");
+		sys_sync();
+		pr_cont("done.\n");
+		trace_suspend_resume(TPS("sync_filesystems"), 0, false);
+	}
 #endif
 
 	pr_debug("PM: Preparing system for sleep (%s)\n", pm_states[state]);
@@ -582,3 +595,7 @@ int pm_suspend(suspend_state_t state)
 	return error;
 }
 EXPORT_SYMBOL(pm_suspend);
+
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "s22_pm."
+module_param_named(skip_sync, s22_skip_sync, bool, 0644);
