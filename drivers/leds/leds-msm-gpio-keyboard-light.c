@@ -29,6 +29,14 @@
  * s22_kbd_light_lid(); the display state from FB_EVENT_BLANK on fb0.
  * Manual brightness writes still work and last until the next lid/blank
  * change; follow_lid=N hands the light back to userspace.
+ *
+ * v23 kbl_timeout_ms (v24 default 5000, v26 8000; 0 = the rule above): with N > 0 the light
+ * also needs a recent key: it goes on at a press of the matrix keypad and
+ * off N ms after the last press, and stays off with the lid closed or fb0
+ * blanked.  A press with fb0 blanked (the one that wakes the screen) only
+ * stores its time: at unblank the light goes on for what is left of the N
+ * ms.  The input handler that sees the keypad is registered only while
+ * N > 0, and no work is queued with fb0 blanked or the lid closed.
  */
 
 #include <linux/kernel.h>
@@ -43,6 +51,10 @@
 #include <linux/fb.h>
 #include <linux/mutex.h>
 #include <linux/moduleparam.h>
+#include <linux/input.h>
+#include <linux/jiffies.h>
+#include <linux/slab.h>
+#include <linux/workqueue.h>
 
 #define LED_GPIO_KBD_DRIVER_NAME	"qcom,leds-gpio-keyboard_light"
 #define LED_TRIGGER_DEFAULT		"none"
@@ -60,6 +72,34 @@ static int kbd_lid_open = -1;	/* -1 until the hall driver reports */
 static bool kbd_fb_on = true;	/* fb0 is unblanked at boot */
 static bool follow_lid = true;
 
+/* v24: 5000 by default (K0 16-10-2026: the light costs 28 mA); v26: 8000 (Axel 19-10) */
+static unsigned int kbl_timeout_ms = 8000;
+static bool kbd_ready;			/* probe done: handler may register */
+static bool kbd_handler_on;
+static bool kbd_recent;			/* a key within kbl_timeout_ms */
+static unsigned long kbd_last_key;	/* jiffies of the last press */
+static bool kbd_key_seen;
+static unsigned int kbd_key_n, kbd_off_n;
+static void kbd_key_fn(struct work_struct *work);
+static void kbd_off_fn(struct work_struct *work);
+static DECLARE_WORK(kbd_key_work, kbd_key_fn);
+static DECLARE_DELAYED_WORK(kbd_off_work, kbd_off_fn);
+
+/*
+ * N (default): a 0 written to brightness from userspace changes nothing
+ * for the keypress light.  Y: with fb0 unblanked it keeps the light off
+ * until the next lid or fb0 blank change, or until userspace writes a
+ * value above 0.
+ */
+static bool userspace_zero_inhibits;
+module_param(userspace_zero_inhibits, bool, 0644);
+MODULE_PARM_DESC(userspace_zero_inhibits,
+	"a 0 written to brightness with fb0 on keeps the keypress light off until the next lid/fb0 change or a write above 0 (default N)");
+static bool kbd_userspace_inhibit;
+
+static void led_gpio_brightness_set(struct led_classdev *led_cdev,
+				    enum led_brightness value);
+
 static void kbd_auto_apply_locked(void)
 {
 	bool on;
@@ -67,13 +107,183 @@ static void kbd_auto_apply_locked(void)
 	if (!kbd_auto_led || !follow_lid || kbd_lid_open < 0)
 		return;
 	on = kbd_lid_open && kbd_fb_on;
+	if (on && kbl_timeout_ms)
+		on = kbd_recent && !kbd_userspace_inhibit;
 	if (!!kbd_auto_led->brightness == on)
 		return;
-	led_set_brightness(&kbd_auto_led->cdev, on ? LED_FULL : LED_OFF);
+	/* the driver function, not led_set_brightness(): the userspace hook
+	 * below takes kbd_auto_lock, which every caller here already holds */
+	led_gpio_brightness_set(&kbd_auto_led->cdev, on ? LED_FULL : LED_OFF);
 	pr_info("keyboard_light: lid %s, fb0 %s -> %s\n",
 		kbd_lid_open ? "open" : "closed", kbd_fb_on ? "on" : "off",
 		on ? "on" : "off");
 }
+
+/* Time left of the window opened by the last press, 0 = closed. */
+static unsigned long kbd_left_locked(void)
+{
+	unsigned long due;
+
+	if (!kbl_timeout_ms || !kbd_key_seen)
+		return 0;
+	due = kbd_last_key + msecs_to_jiffies(kbl_timeout_ms);
+	return time_before(jiffies, due) ? due - jiffies : 0;
+}
+
+/* Lid, fb0 or timeout changed: recompute the window, arm or drop the off. */
+static void kbd_window_locked(void)
+{
+	unsigned long left = 0;
+
+	if (kbl_timeout_ms && kbd_lid_open == 1 && kbd_fb_on)
+		left = kbd_left_locked();
+	kbd_recent = left != 0;
+	if (left)
+		mod_delayed_work(system_wq, &kbd_off_work, left);
+	else
+		cancel_delayed_work(&kbd_off_work);
+}
+
+static void kbd_key_fn(struct work_struct *work)
+{
+	mutex_lock(&kbd_auto_lock);
+	if (kbl_timeout_ms && follow_lid && kbd_lid_open == 1 && kbd_fb_on) {
+		kbd_window_locked();
+		kbd_auto_apply_locked();
+	}
+	mutex_unlock(&kbd_auto_lock);
+}
+
+static void kbd_off_fn(struct work_struct *work)
+{
+	mutex_lock(&kbd_auto_lock);
+	kbd_window_locked();	/* re-arms if a press came meanwhile */
+	if (!kbd_recent)
+		kbd_off_n++;
+	kbd_auto_apply_locked();
+	mutex_unlock(&kbd_auto_lock);
+}
+
+/* Input core, dev->event_lock held: timestamp and queue only. */
+static void kbd_input_event(struct input_handle *handle, unsigned int type,
+			    unsigned int code, int value)
+{
+	if (type != EV_KEY || !value)
+		return;
+	WRITE_ONCE(kbd_last_key, jiffies);
+	WRITE_ONCE(kbd_key_seen, true);
+	kbd_key_n++;
+	if (READ_ONCE(follow_lid) && READ_ONCE(kbd_fb_on) &&
+	    READ_ONCE(kbd_lid_open) == 1)
+		schedule_work(&kbd_key_work);
+}
+
+static int kbd_input_connect(struct input_handler *handler,
+			     struct input_dev *dev,
+			     const struct input_device_id *id)
+{
+	struct input_handle *handle;
+	int ret;
+
+	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+	if (!handle)
+		return -ENOMEM;
+	handle->dev = dev;
+	handle->handler = handler;
+	handle->name = "keyboard_light";
+	ret = input_register_handle(handle);
+	if (ret)
+		goto err_free;
+	ret = input_open_device(handle);
+	if (ret)
+		goto err_unregister;
+	return 0;
+err_unregister:
+	input_unregister_handle(handle);
+err_free:
+	kfree(handle);
+	return ret;
+}
+
+static void kbd_input_disconnect(struct input_handle *handle)
+{
+	input_close_device(handle);
+	input_unregister_handle(handle);
+	kfree(handle);
+}
+
+/* the matrix keypad: the only input device with KEY_NUMERIC_POUND */
+static const struct input_device_id kbd_input_ids[] = {
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
+			 INPUT_DEVICE_ID_MATCH_KEYBIT,
+		.evbit = { BIT_MASK(EV_KEY) },
+		.keybit = { [BIT_WORD(KEY_NUMERIC_POUND)] =
+			    BIT_MASK(KEY_NUMERIC_POUND) },
+	},
+	{ },
+};
+
+static struct input_handler kbd_input_handler = {
+	.event = kbd_input_event,
+	.connect = kbd_input_connect,
+	.disconnect = kbd_input_disconnect,
+	.name = "keyboard_light",
+	.id_table = kbd_input_ids,
+};
+
+static void kbd_handler_sync_locked(void)
+{
+	bool want = kbd_ready && kbl_timeout_ms;
+
+	if (want == kbd_handler_on)
+		return;
+	if (want) {
+		if (!input_register_handler(&kbd_input_handler))
+			kbd_handler_on = true;
+	} else {
+		input_unregister_handler(&kbd_input_handler);
+		kbd_handler_on = false;
+	}
+}
+
+static int kbl_timeout_ms_set(const char *val, const struct kernel_param *kp)
+{
+	int rc;
+
+	mutex_lock(&kbd_auto_lock);
+	rc = param_set_uint(val, kp);
+	if (!rc) {
+		kbd_handler_sync_locked();
+		kbd_window_locked();
+		kbd_auto_apply_locked();
+	}
+	mutex_unlock(&kbd_auto_lock);
+	return rc;
+}
+
+static const struct kernel_param_ops kbl_timeout_ms_ops = {
+	.set = kbl_timeout_ms_set,
+	.get = param_get_uint,
+};
+module_param_cb(kbl_timeout_ms, &kbl_timeout_ms_ops, &kbl_timeout_ms, 0644);
+MODULE_PARM_DESC(kbl_timeout_ms,
+	"light on at a keypad press, off this long after the last (0 = lid+fb0 rule)");
+
+static int kbl_state_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"handler %d\nlid %d\nfb0 %d\nrecent %d\nled %d\nkeys %u\n"
+		"timeouts %u\ninhibit %d\n", kbd_handler_on, READ_ONCE(kbd_lid_open),
+		READ_ONCE(kbd_fb_on), READ_ONCE(kbd_recent),
+		kbd_auto_led ? !!kbd_auto_led->brightness : -1,
+		kbd_key_n, kbd_off_n, READ_ONCE(kbd_userspace_inhibit));
+}
+
+static const struct kernel_param_ops kbl_state_ops = {
+	.get = kbl_state_get,
+};
+module_param_cb(kbl_state, &kbl_state_ops, NULL, 0444);
 
 static int follow_lid_set(const char *val, const struct kernel_param *kp)
 {
@@ -99,7 +309,10 @@ MODULE_PARM_DESC(follow_lid,
 void s22_kbd_light_lid(int open)
 {
 	mutex_lock(&kbd_auto_lock);
-	kbd_lid_open = !!open;
+	WRITE_ONCE(kbd_lid_open, !!open);
+	kbd_userspace_inhibit = false;
+	if (kbl_timeout_ms)
+		kbd_window_locked();
 	kbd_auto_apply_locked();
 	mutex_unlock(&kbd_auto_lock);
 }
@@ -114,7 +327,10 @@ static int kbd_fb_notifier_cb(struct notifier_block *nb, unsigned long event,
 		return 0;
 
 	mutex_lock(&kbd_auto_lock);
-	kbd_fb_on = *(int *)evdata->data == FB_BLANK_UNBLANK;
+	WRITE_ONCE(kbd_fb_on, *(int *)evdata->data == FB_BLANK_UNBLANK);
+	kbd_userspace_inhibit = false;
+	if (kbl_timeout_ms)
+		kbd_window_locked();
 	kbd_auto_apply_locked();
 	mutex_unlock(&kbd_auto_lock);
 	return 0;
@@ -133,6 +349,18 @@ static void led_gpio_brightness_set(struct led_classdev *led_cdev,
 		return;
 	}
 	led->brightness = value;
+}
+
+static void kbd_userspace_brightness_set(struct led_classdev *led_cdev,
+					 enum led_brightness value)
+{
+	mutex_lock(&kbd_auto_lock);
+	if (value > LED_OFF)
+		kbd_userspace_inhibit = false;
+	else if (userspace_zero_inhibits && kbd_fb_on)
+		kbd_userspace_inhibit = true;
+	mutex_unlock(&kbd_auto_lock);
+	led_gpio_brightness_set(led_cdev, value);
 }
 
 static enum led_brightness led_gpio_brightness_get(struct led_classdev *led_cdev)
@@ -183,7 +411,7 @@ static int led_gpio_keyboard_light_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, led);
 	led->cdev.max_brightness = LED_FULL;
-	led->cdev.brightness_set = led_gpio_brightness_set;
+	led->cdev.brightness_set = kbd_userspace_brightness_set;
 	led->cdev.brightness_get = led_gpio_brightness_get;
 
 	rc = led_classdev_register(&pdev->dev, &led->cdev);
@@ -200,6 +428,10 @@ static int led_gpio_keyboard_light_probe(struct platform_device *pdev)
 
 	mutex_lock(&kbd_auto_lock);
 	kbd_auto_led = led;
+	kbd_ready = true;
+	kbd_handler_sync_locked();
+	if (kbl_timeout_ms)
+		kbd_window_locked();
 	kbd_auto_apply_locked();
 	mutex_unlock(&kbd_auto_lock);
 
@@ -213,7 +445,11 @@ static int led_gpio_keyboard_light_remove(struct platform_device *pdev)
 	fb_unregister_client(&led->fb_notif);
 	mutex_lock(&kbd_auto_lock);
 	kbd_auto_led = NULL;
+	kbd_ready = false;
+	kbd_handler_sync_locked();
 	mutex_unlock(&kbd_auto_lock);
+	cancel_work_sync(&kbd_key_work);
+	cancel_delayed_work_sync(&kbd_off_work);
 	led_classdev_unregister(&led->cdev);
 	return 0;
 }
