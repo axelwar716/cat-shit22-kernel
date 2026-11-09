@@ -1159,6 +1159,9 @@ void run_posix_cpu_timers(struct task_struct *tsk)
 	struct k_itimer *timer, *next;
 	unsigned long flags;
 
+	if (tsk->exit_state)
+		return;
+
 	WARN_ON_ONCE(!irqs_disabled());
 
 	/*
