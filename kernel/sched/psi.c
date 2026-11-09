@@ -140,6 +140,7 @@
 #include <linux/file.h>
 #include <linux/poll.h>
 #include <linux/psi.h>
+#include <linux/moduleparam.h>
 #include "sched.h"
 
 static int psi_bug __read_mostly;
@@ -179,7 +180,18 @@ static struct psi_group psi_system = {
 
 static void psi_avgs_work(struct work_struct *work);
 
-static void group_init(struct psi_group *group)
+/*
+ * s22: per-cgroup averaging work is deferrable, so the 2 s aggregation of
+ * the ~170 Android uid_/pid_ cgroups no longer wakes an idle CPU on its own;
+ * averages catch up on the next wake (missed periods are accounted).
+ * psi_system (/proc/pressure, lmkd) and trigger polling are untouched.
+ * Read when a group is created.
+ */
+static bool s22_cgroup_avgs_deferrable = true;
+module_param_named(s22_cgroup_avgs_deferrable, s22_cgroup_avgs_deferrable,
+		   bool, 0644);
+
+static void group_init(struct psi_group *group, bool deferrable)
 {
 	int cpu;
 
@@ -187,7 +199,10 @@ static void group_init(struct psi_group *group)
 		seqcount_init(&per_cpu_ptr(group->pcpu, cpu)->seq);
 	group->avg_last_update = sched_clock();
 	group->avg_next_update = group->avg_last_update + psi_period;
-	INIT_DELAYED_WORK(&group->avgs_work, psi_avgs_work);
+	if (deferrable)
+		INIT_DEFERRABLE_WORK(&group->avgs_work, psi_avgs_work);
+	else
+		INIT_DELAYED_WORK(&group->avgs_work, psi_avgs_work);
 	mutex_init(&group->avgs_lock);
 	/* Init trigger-related members */
 	atomic_set(&group->poll_scheduled, 0);
@@ -210,7 +225,7 @@ void __init psi_init(void)
 	}
 
 	psi_period = jiffies_to_nsecs(PSI_FREQ);
-	group_init(&psi_system);
+	group_init(&psi_system, false);
 }
 
 static bool test_state(unsigned int *tasks, enum psi_states state)
@@ -872,7 +887,7 @@ int psi_cgroup_alloc(struct cgroup *cgroup)
 	cgroup->psi.pcpu = alloc_percpu(struct psi_group_cpu);
 	if (!cgroup->psi.pcpu)
 		return -ENOMEM;
-	group_init(&cgroup->psi);
+	group_init(&cgroup->psi, s22_cgroup_avgs_deferrable);
 	return 0;
 }
 
