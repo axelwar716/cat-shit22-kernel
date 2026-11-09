@@ -32,7 +32,7 @@
 
 #define MAX_LONG_SIZE 24
 #define DEFAULT_RQ_POLL_JIFFIES 1
-#define DEFAULT_DEF_TIMER_JIFFIES 5
+#define DEFAULT_DEF_TIMER_JIFFIES msecs_to_jiffies(3600000)
 
 struct notifier_block freq_transition;
 struct notifier_block cpu_hotplug;
