@@ -103,6 +103,10 @@ extern time64_t s22_sys_tz_set;
 static bool kc_autonomous = true;
 static bool kc_auto_h24 = true;
 static int kc_auto_bl_secs = 8;
+/* v24b: N = with the lid closed and the backlight off the clock is not
+ * redrawn and no minute alarm is armed (unreadable without light, Axel
+ * 17-10-2026); a side key redraws first, then lights.  Y = v24. */
+static bool kc_dark_tick;
 static int kc_dst = -1;			/* -1 auto, 0 off, 1 EU, 2 US */
 
 static struct s22_kclock {
@@ -156,7 +160,7 @@ static struct s22_kclock {
 	bool ready;			/* buffers, alarm and wakeup source set up */
 
 	u32 n_frames, n_partial, n_same, n_nobg, n_off, n_err, n_alarm, n_resume;
-	u32 n_take, n_release, n_keys;
+	u32 n_take, n_release, n_keys, n_dark;
 	u32 n_enter, n_leave, n_von, n_voff, n_swallow;
 } kc = {
 	.lock = __MUTEX_INITIALIZER(kc.lock),
@@ -333,6 +337,13 @@ static int kc_send_frame(struct spi_panel_data *ctrl, const void *buf,
 	return rc;
 }
 
+/* v24b: lid closed, kernel drawing, backlight off and nothing to light */
+static bool kc_dark_locked(void)
+{
+	return kc.own && !kc.bl_lit && !kc.light_pending && !kc.full_pending &&
+	       !READ_ONCE(kc_dark_tick);
+}
+
 static void kc_arm_locked(void)
 {
 	s64 next;
@@ -341,6 +352,8 @@ static void kc_arm_locked(void)
 		return;
 	alarm_try_to_cancel(&kc.alarm);
 	if (!kc.enabled && !kc.own)
+		return;
+	if (kc_dark_locked())
 		return;
 	next = (div_s64(ktime_get_real_seconds(), 60) + 1) * 60 + KC_LAG_S;
 	alarm_start(&kc.alarm, ktime_set(next, 0));
@@ -369,16 +382,25 @@ static void kc_bl_off_fn(struct work_struct *work)
 	if (kc.own && kc.bl_lit && READ_ONCE(kc_auto_bl_secs) >= 0) {
 		mdss_spi_s22_cover_bl(0);
 		kc.bl_lit = false;
+		kc_arm_locked();	/* v24b: dark, cancels the minute alarm */
 	}
 	mutex_unlock(&kc.lock);
 }
+
+static void kc_queue_tick(void);
 
 static void kc_key_fn(struct work_struct *work)
 {
 	mutex_lock(&kc.lock);
 	if (kc.own) {
 		kc.n_keys++;
-		kc_light_locked();
+		if (kc.bl_lit || READ_ONCE(kc_dark_tick)) {
+			kc_light_locked();
+		} else {
+			/* v24b: the panel may show an old minute: redraw, then light */
+			kc.light_pending = true;
+			kc_queue_tick();
+		}
 	}
 	mutex_unlock(&kc.lock);
 }
@@ -549,7 +571,9 @@ static void kc_tick(void)
 	now_min = (u32)div_s64(ktime_get_real_seconds(), 60);
 	if ((READ_ONCE(kc.active) || (READ_ONCE(kc_autonomous) &&
 				      !READ_ONCE(kc.client))) &&
-	    !READ_ONCE(kc.lid_open) && now_min != READ_ONCE(kc.batt_min))
+	    !READ_ONCE(kc.lid_open) && now_min != READ_ONCE(kc.batt_min) &&
+	    !(READ_ONCE(kc.own) && !READ_ONCE(kc.bl_lit) &&
+	      !READ_ONCE(kc.light_pending) && !READ_ONCE(kc_dark_tick)))
 		batt_read = kc_read_batt(&cap, &chg);
 
 	mutex_lock(&kc.lock);
@@ -577,9 +601,17 @@ static void kc_tick(void)
 		goto out;
 	if (!kc.enabled && !kc.own)
 		goto out;
+	if (kc_dark_locked()) {
+		kc.n_dark++;
+		goto out;
+	}
 	minute = kc_local_minute();
 	if (minute == kc.shown && !kc.full_pending) {
 		kc.n_same++;
+		if (kc.own && kc.light_pending) {
+			kc.light_pending = false;
+			kc_light_locked();
+		}
 		goto out;
 	}
 	if (kc.own) {
@@ -891,7 +923,7 @@ static int kc_config_get(char *buf, const struct kernel_param *kp)
 
 	mutex_lock(&kc.lock);
 	n = scnprintf(buf, PAGE_SIZE,
-		"%d %d %d %d %d %d %d %d 0x%04x %lld %lld %lld | window %s lid %s bg %d shown %lld | frames %u partial %u same %u nobg %u off %u err %u alarm %u resume %u | auto %s client %d android %s own %d bl %d take %u release %u keys %u tz %d set %lld | active %d busy %d enter %u leave %u von %u voff %u swallow %u batt %d%s\n",
+		"%d %d %d %d %d %d %d %d 0x%04x %lld %lld %lld | window %s lid %s bg %d shown %lld | frames %u partial %u same %u nobg %u off %u err %u alarm %u resume %u | auto %s client %d android %s own %d bl %d take %u release %u keys %u tz %d set %lld | active %d busy %d enter %u leave %u von %u voff %u swallow %u batt %d%s | dark %u\n",
 		kc.enabled, kc.x, kc.y, kc.w, kc.h, kc.cx, kc.base, kc.h24,
 		kc.color, kc.off, kc.next_utc, kc.next_off,
 		kc.window_ok ? "ok" : "unusable",
@@ -905,7 +937,7 @@ static int kc_config_get(char *buf, const struct kernel_param *kp)
 		(long long)READ_ONCE(s22_sys_tz_set), kc.active,
 		kc.android_busy, kc.n_enter, kc.n_leave, kc.n_von, kc.n_voff,
 		READ_ONCE(kc.n_swallow), kc.batt_cap,
-		kc.batt_chg ? " chg" : "");
+		kc.batt_chg ? " chg" : "", kc.n_dark);
 	mutex_unlock(&kc.lock);
 	return n;
 }
@@ -940,6 +972,22 @@ MODULE_PARM_DESC(auto_h24, "autonomous clock: 24 h (Y) or 12 h (N)");
 module_param_named(auto_bl_secs, kc_auto_bl_secs, int, 0644);
 MODULE_PARM_DESC(auto_bl_secs,
 	"autonomous clock: backlight seconds after lid close or side key (0 never, <0 always)");
+static int kc_dark_tick_set(const char *val, const struct kernel_param *kp)
+{
+	int rc = param_set_bool(val, kp);
+
+	if (!rc)
+		kc_queue_tick();	/* Y while dark: redraw and arm now */
+	return rc;
+}
+
+static const struct kernel_param_ops kc_dark_tick_ops = {
+	.set = kc_dark_tick_set,
+	.get = param_get_bool,
+};
+module_param_cb(dark_tick, &kc_dark_tick_ops, &kc_dark_tick, 0644);
+MODULE_PARM_DESC(dark_tick,
+	"autonomous clock: keep redrawing every minute with the backlight off (Y = v24; N = redraw only when lit)");
 module_param_named(dst, kc_dst, int, 0644);
 MODULE_PARM_DESC(dst,
 	"autonomous clock DST until Android resets the zone: -1 auto, 0 off, 1 EU, 2 US");
