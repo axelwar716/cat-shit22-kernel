@@ -79,6 +79,106 @@ static s64 kc_dst_local(time64_t now, int off, time64_t set, int rule)
 	return now + off + d * 3600;
 }
 
+/*
+ * Timezone table (s22_kclock.tz), written by userspace after Android has
+ * chosen its zone: "off0,t1,off1,...,t4,off4", decimal seconds, off0 the
+ * UTC offset until t1 and offN the offset from tN on (at most four
+ * changes, offsets within +-15 h, strictly increasing UTC instants below
+ * 2^32).  Anything else, or an empty string, leaves the table invalid and
+ * kc_tz_local() falls back to kc_dst_local() unchanged.
+ */
+#define KC_TZ_MAX_OFF	(15 * 3600)
+#define KC_TZ_MAX_CHG	4
+#define KC_TZ_MAX_T	0xffffffffLL
+
+struct kc_tz_table {
+	bool valid;
+	s32 initial;
+	int count;
+	struct {
+		s64 transition;
+		s32 offset;
+	} changes[KC_TZ_MAX_CHG];
+};
+
+/* One decimal field: digits only (a sign if signed_ok), value <= max. */
+static inline bool kc_tz_num(const char **pp, bool signed_ok, s64 max, s64 *val)
+{
+	const char *p = *pp;
+	bool neg = false;
+	s64 v = 0;
+
+	if (signed_ok && (*p == '-' || *p == '+')) {
+		neg = *p == '-';
+		p++;
+	}
+	if (*p < '0' || *p > '9')
+		return false;
+	while (*p >= '0' && *p <= '9') {
+		v = v * 10 + (*p - '0');
+		if (v > max)
+			return false;
+		p++;
+	}
+	*val = neg ? -v : v;
+	*pp = p;
+	return true;
+}
+
+static inline bool kc_tz_space(char c)
+{
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+static inline void kc_tz_parse(const char *buf, struct kc_tz_table *tbl)
+{
+	const char *p = buf;
+	s64 t, off, last = -1;
+
+	memset(tbl, 0, sizeof(*tbl));
+	if (!buf)
+		return;
+	while (kc_tz_space(*p))
+		p++;
+	if (!kc_tz_num(&p, true, KC_TZ_MAX_OFF, &off))
+		return;
+	tbl->initial = off;
+	while (*p == ',') {
+		p++;
+		if (tbl->count >= KC_TZ_MAX_CHG ||
+		    !kc_tz_num(&p, false, KC_TZ_MAX_T, &t) || t <= last ||
+		    *p++ != ',' || !kc_tz_num(&p, true, KC_TZ_MAX_OFF, &off))
+			goto bad;
+		tbl->changes[tbl->count].transition = t;
+		tbl->changes[tbl->count].offset = off;
+		tbl->count++;
+		last = t;
+	}
+	while (kc_tz_space(*p))
+		p++;
+	if (*p)
+		goto bad;
+	tbl->valid = true;
+	return;
+bad:
+	memset(tbl, 0, sizeof(*tbl));
+}
+
+/* Local time: from the table if valid, else exactly kc_dst_local(). */
+static inline s64 kc_tz_local(time64_t now, const struct kc_tz_table *tbl,
+			      int sys_off, time64_t set, int rule)
+{
+	s32 off;
+	int i;
+
+	if (!tbl->valid)
+		return kc_dst_local(now, sys_off, set, rule);
+	off = tbl->initial;
+	for (i = 0; i < tbl->count && now >= tbl->changes[i].transition; i++)
+		off = tbl->changes[i].offset;
+	return now + off;
+}
+
 /* "HH:MM" (24 h) or "H:MM"/"HH:MM" (12 h) from the minute of the day. */
 static int kc_format_hm(u32 day_min, bool h24, char *s)
 {

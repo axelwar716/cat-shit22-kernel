@@ -79,6 +79,7 @@
 #include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/time.h>
 #include <linux/timekeeping.h>
@@ -184,12 +185,22 @@ static struct s22_kclock {
 	.batt_min = U32_MAX,
 };
 
-/* Local time for the autonomous clock: sys_tz plus the DST hour Android
- * has not applied yet (s22_kclock_logic.h). */
+/* s22_kclock.tz table (written under kc_tz_lock, read as a copy) */
+static struct kc_tz_table kc_tz_tbl;
+static DEFINE_SPINLOCK(kc_tz_lock);
+
+/* Local time for the autonomous clock: the tz table if set, else sys_tz plus
+ * the DST hour Android has not applied yet (s22_kclock_logic.h). */
 static s64 kc_auto_local(time64_t now)
 {
-	return kc_dst_local(now, -sys_tz.tz_minuteswest * 60,
-			    READ_ONCE(s22_sys_tz_set), READ_ONCE(kc_dst));
+	struct kc_tz_table tbl;
+	unsigned long flags;
+
+	spin_lock_irqsave(&kc_tz_lock, flags);
+	tbl = kc_tz_tbl;
+	spin_unlock_irqrestore(&kc_tz_lock, flags);
+	return kc_tz_local(now, &tbl, -sys_tz.tz_minuteswest * 60,
+			   READ_ONCE(s22_sys_tz_set), READ_ONCE(kc_dst));
 }
 
 static s64 kc_local_minute(void)
@@ -1047,6 +1058,40 @@ MODULE_PARM_DESC(dark_off,
 module_param_named(bl_nowake, kc_bl_nowake, bool, 0644);
 MODULE_PARM_DESC(bl_nowake,
 	"autonomous clock: suspend while the backlight is lit and turn it off from a wakeup alarm (Y = C4; N = stay awake while lit)");
+/* tz: "off0,t1,off1,...": see kc_tz_parse(); empty = sys_tz + kc_dst */
+static char kc_tz_param[256];
+static struct kparam_string kc_tz_kps = {
+	.maxlen = sizeof(kc_tz_param),
+	.string = kc_tz_param,
+};
+
+static int kc_tz_set(const char *val, const struct kernel_param *kp)
+{
+	struct kc_tz_table tbl;
+	unsigned long flags;
+	int rc = param_set_copystring(val, kp);
+
+	if (rc)
+		return rc;
+	kc_tz_parse(kc_tz_param, &tbl);
+	spin_lock_irqsave(&kc_tz_lock, flags);
+	kc_tz_tbl = tbl;
+	spin_unlock_irqrestore(&kc_tz_lock, flags);
+	mutex_lock(&kc.lock);
+	kc.shown = -1;
+	kc_arm_locked();
+	kc_queue_tick();
+	mutex_unlock(&kc.lock);
+	return 0;
+}
+
+static const struct kernel_param_ops kc_tz_ops = {
+	.set = kc_tz_set,
+	.get = param_get_string,
+};
+module_param_cb(tz, &kc_tz_ops, &kc_tz_kps, 0644);
+MODULE_PARM_DESC(tz,
+	"autonomous clock timezone table off0,t1,off1,...,t4,off4 (UTC seconds; empty = sys_tz + dst)");
 module_param_named(dst, kc_dst, int, 0644);
 MODULE_PARM_DESC(dst,
 	"autonomous clock DST until Android resets the zone: -1 auto, 0 off, 1 EU, 2 US");
